@@ -1,0 +1,83 @@
+name: Build OpenSSL for macOS universal2 (seal)
+description: >-
+  seal: the pyca/infra build-macos-openssl.yml artifact that 43.0.3 downloaded
+  (OpenSSL 3.3.2, Oct 2024) has expired, and the current one ships OpenSSL 4.x
+  which 43.0.3's openssl-sys refuses. Rebuild it the way pyca/infra@f14188ef
+  (the infra commit current when 43.0.3 was released) did: same
+  openssl-version.sh (version, sha256, flags), per-arch Configure with the same
+  CFLAGS/openssldir/prefix, then lipo into universal2. Output lands in
+  ../openssl-macos-universal2/ exactly where the download step used to put it.
+  The OpenSSL CVE backports vendored in seal-openssl/ are applied to each
+  extracted tree before Configure (.github/bin/seal_apply_openssl_patches.sh),
+  so the caller's checkout must include both paths.
+
+runs:
+  using: "composite"
+
+  steps:
+    - name: Load OpenSSL cache
+      id: cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v4.0.2 is auto-failed by GitHub (retired cache service API)
+      with:
+        path: ${{ runner.temp }}/openssl-macos-universal2
+        key: seal-openssl-macos-universal2-f14188ef-${{ hashFiles('.github/actions/seal-openssl-macos/action.yml', '.github/bin/seal_apply_openssl_patches.sh', 'seal-openssl/**') }}-0
+    - name: Build OpenSSL (pyca/infra build-macos-openssl.yml, both arches)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -x
+        curl -fsSL -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/f14188efc1e6a9e183b3786e7da171d4c632661a/cryptography-linux/openssl-version.sh
+        source "$RUNNER_TEMP/openssl-version.sh"
+        WORKDIR="$RUNNER_TEMP/openssl-build"
+        mkdir -p "$WORKDIR"
+        cd "$WORKDIR"
+        curl -Lo openssl.tar.gz https://github.com/openssl/openssl/releases/download/$OPENSSL_VERSION/$OPENSSL_VERSION.tar.gz
+        shasum -a 256 -c <<< "$OPENSSL_SHA256 *openssl.tar.gz"
+        # pyca/infra builds each arch in its own job with --prefix=<workspace>/artifact;
+        # reuse that exact prefix so the compiled-in install paths match.
+        BASEDIR=/Users/runner/work/infra/infra
+        for ARCH in x86_64 arm64; do
+          if [ "$ARCH" = "x86_64" ]; then
+            ARTIFACT_NAME=x86-64
+            ARCH_CFLAGS="-mmacosx-version-min=10.12 -march=core2"
+            OPENSSLDIR="/usr/local/etc/openssl@3"
+          else
+            ARTIFACT_NAME=arm64
+            ARCH_CFLAGS="-mmacosx-version-min=11.0"
+            OPENSSLDIR="/opt/homebrew/etc/openssl@3"
+          fi
+          rm -rf "$BASEDIR" "src-$ARCH"
+          mkdir -p "$BASEDIR/artifact" "src-$ARCH"
+          tar zxf openssl.tar.gz -C "src-$ARCH"
+          (
+            cd src-$ARCH/openssl*
+            bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+            export CFLAGS="$ARCH_CFLAGS"
+            perl ./Configure \
+                --prefix="${BASEDIR}/artifact" \
+                --openssldir=${OPENSSLDIR} \
+                darwin64-${ARCH}-cc \
+                $OPENSSL_BUILD_FLAGS
+            make -j$(sysctl -n hw.logicalcpu)
+            make install_sw
+          )
+          mv "$BASEDIR/artifact" "$WORKDIR/$ARTIFACT_NAME"
+        done
+        rm -rf "$BASEDIR"
+        # universal2 job of build-macos-openssl.yml
+        OUT="$RUNNER_TEMP/openssl-macos-universal2"
+        mkdir -p "$OUT"
+        cd "$OUT"
+        mkdir bin lib
+        cp -r "$WORKDIR/x86-64/include" .
+        cp -r "$WORKDIR/x86-64/lib/pkgconfig" lib/
+        lipo -create -output lib/libssl.a "$WORKDIR/x86-64/lib/libssl.a" "$WORKDIR/arm64/lib/libssl.a"
+        lipo -create -output lib/libcrypto.a "$WORKDIR/x86-64/lib/libcrypto.a" "$WORKDIR/arm64/lib/libcrypto.a"
+        rm -rf "$WORKDIR"
+    - name: Place OpenSSL where the pyca/infra download step put it
+      shell: bash
+      run: |
+        rm -rf "$GITHUB_WORKSPACE/../openssl-macos-universal2"
+        cp -R "$RUNNER_TEMP/openssl-macos-universal2" "$GITHUB_WORKSPACE/../openssl-macos-universal2"
+        ls -R "$GITHUB_WORKSPACE/../openssl-macos-universal2" | head -40
+        lipo -info "$GITHUB_WORKSPACE/../openssl-macos-universal2/lib/libcrypto.a"

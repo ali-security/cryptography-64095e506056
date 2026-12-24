@@ -6,26 +6,19 @@ on:
     inputs:
       version:
         description: The version to build
-  # Do not add any non-tag push events without updating pypi-publish.yml. If
-  # you do, it'll upload wheels to PyPI.
-  push:
-    tags:
-      - '*.*'
-      - '*.*.*'
-  pull_request:
-    paths:
-      - .github/workflows/wheel-builder.yml
-      - .github/requirements/**
-      - pyproject.toml
-      - vectors/pyproject.toml
+  # seal: push/pull_request triggers removed; fork runs via workflow_dispatch only
 
 env:
   BUILD_REQUIREMENTS_PATH: .github/requirements/build-requirements.txt
+  # seal: registry time machine (43.0.3 release date) so every pip call, including the
+  # isolated PEP 517 build envs (maturin 1.7.4 then), resolves the PyPI state of Oct 2024
+  PIP_INDEX_URL: https://:2024-10-18T15:57:36Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   sdist:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
     name: sdists
+    timeout-minutes: 15  # seal: cap job runtime
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         with:
@@ -49,6 +42,181 @@ jobs:
           name: "vectors-sdist-wheel"
           path: vectors/dist/cryptography*
 
+  # seal: every wheel statically bundles OpenSSL 3.3.2 with the seal-openssl/
+  # backports applied, and cryptography exposes no TLS API, so the bundled
+  # fixes are exercised with OpenSSL's own tests. For CVE-2024-12797 that is
+  # test_rpk, which the upstream fix (openssl@87ebd203) extends with cases 16
+  # and 17: an untrusted server raw public key under SSL_VERIFY_PEER must abort
+  # the handshake. Same pyca/infra@f14188ef version and flags as the wheels,
+  # minus no-apps (it cascades to no-tests; it only drops the openssl CLI).
+  # The new cases are first run against the unpatched library to show they
+  # reproduce the vulnerability, then against the fixed one.
+  # For CVE-2026-45447 (openssl@a541ae8, PKCS7_verify() freeing the caller's
+  # indata BIO when digestAlgorithms is an empty SET) upstream adds no test:
+  # test_pkcs7/test_cms are run on the patched tree for regressions, and
+  # .github/bin/seal_cve_2026_45447_repro.c, linked against an ASan build of
+  # the same release, must report the use-after-free on the unpatched library
+  # and run clean once the seal-openssl patches are applied.
+  openssl-tests:
+    runs-on: ubuntu-24.04
+    name: "Bundled OpenSSL tests (CVE-2024-12797 test_rpk, CVE-2026-45447 PKCS7_verify)"
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      # rpktest iteration J runs case (J - 1) % RPK_TESTS; the fix adds cases
+      # 16 and 17 and raises RPK_TESTS from 16 to 18.
+      RPK_SUMMARY: |
+        /ok [0-9]+ - iteration [0-9]+/ {
+          for (i = 1; i < NF; i++) if ($i == "iteration") n = $(i + 1)
+          c = (n - 1) % cases
+          if ($0 ~ /not ok/) { bad++; if (c >= 16) badcve++; print "FAILED iteration " n " (rpktest case " c ")" }
+          else if ($0 ~ /# skipped/) skip++
+          else { okc++; if (c >= 16) okcve++ }
+        }
+        END {
+          printf "test_rpk iterations: %d ok, %d skipped, %d failed; CVE-2024-12797 cases 16/17: %d ok, %d failed\n", okc, skip, bad, okcve, badcve
+          if (expect == "pass") exit !(okc > 0 && bad == 0)
+          if (expect == "fixed") exit !(okcve > 0 && bad == 0)
+          if (expect == "reproduced") exit !(bad > 0 && bad == badcve)
+          exit 1
+        }
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/bin/seal_apply_openssl_patches.sh
+            .github/bin/seal_cve_2026_45447_repro.c
+            seal-openssl/
+          sparse-checkout-cone-mode: false
+      - name: Build the pristine OpenSSL release (pyca/infra install_openssl.sh flags)
+        run: |
+          set -x
+          curl -fsSL -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/f14188efc1e6a9e183b3786e7da171d4c632661a/cryptography-linux/openssl-version.sh
+          source "$RUNNER_TEMP/openssl-version.sh"
+          echo "OPENSSL_SRC=$RUNNER_TEMP/$OPENSSL_VERSION" >> $GITHUB_ENV
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/${OPENSSL_VERSION}/${OPENSSL_VERSION}.tar.gz"
+          echo "${OPENSSL_SHA256}  ${OPENSSL_VERSION}.tar.gz" | sha256sum -c -
+          tar zxf "${OPENSSL_VERSION}.tar.gz"
+          cd "${OPENSSL_VERSION}"
+          ./config ${OPENSSL_BUILD_FLAGS//no-apps/} --prefix="$RUNNER_TEMP/openssl-prefix" --openssldir="$RUNNER_TEMP/openssl-prefix"
+          make depend
+          make -j4
+      - name: test_rpk passes on the pristine release (harness baseline)
+        run: |
+          set -x
+          cd "$OPENSSL_SRC"
+          make test TESTS=test_rpk V=1 > "$RUNNER_TEMP/rpk-pristine.log" 2>&1 || { cat "$RUNNER_TEMP/rpk-pristine.log"; exit 1; }
+          tail -n 8 "$RUNNER_TEMP/rpk-pristine.log"
+          grep -x 'Result: PASS' "$RUNNER_TEMP/rpk-pristine.log"
+          awk -v cases=16 -v expect=pass "$RPK_SUMMARY" "$RUNNER_TEMP/rpk-pristine.log"
+      - name: "Negative control: the fix's new test_rpk cases fail on the unpatched library"
+        run: |
+          set -x
+          cd "$OPENSSL_SRC"
+          # Only the test/rpktest.c half of the vendored patch: the library is
+          # still the vulnerable 3.3.2 statem_clnt.c.
+          tr -d '\r' < "$GITHUB_WORKSPACE/seal-openssl/01-CVE-2024-12797.patch" \
+            | git apply --verbose --include='test/rpktest.c' -
+          make -j4
+          status=0
+          make test TESTS=test_rpk V=1 > "$RUNNER_TEMP/rpk-unpatched.log" 2>&1 || status=$?
+          tail -n 12 "$RUNNER_TEMP/rpk-unpatched.log"
+          # Expect a failing run whose failures are all in the new cases 16/17.
+          if [ "$status" -eq 0 ] || ! awk -v cases=18 -v expect=reproduced "$RPK_SUMMARY" "$RUNNER_TEMP/rpk-unpatched.log"; then
+            echo "test_rpk did not fail only in cases 16/17 without the statem_clnt.c fix" >&2
+            exit 1
+          fi
+          echo "EXPECTED: CVE-2024-12797 reproduced on unpatched OpenSSL 3.3.2 - with SSL_VERIFY_PEER the client completed the handshake against an untrusted server raw public key (only the reference fix's new cases 16/17 fail)"
+          # Back the test half out so the next step patches a pristine tree.
+          tr -d '\r' < "$GITHUB_WORKSPACE/seal-openssl/01-CVE-2024-12797.patch" \
+            | git apply --verbose -R --include='test/rpktest.c' -
+      - name: test_rpk passes with the seal-openssl patches applied as the wheels apply them
+        run: |
+          set -x
+          cd "$OPENSSL_SRC"
+          bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+          make -j4
+          make test TESTS=test_rpk V=1 > "$RUNNER_TEMP/rpk-fixed.log" 2>&1 || { cat "$RUNNER_TEMP/rpk-fixed.log"; exit 1; }
+          tail -n 8 "$RUNNER_TEMP/rpk-fixed.log"
+          grep -x 'Result: PASS' "$RUNNER_TEMP/rpk-fixed.log"
+          awk -v cases=18 -v expect=fixed "$RPK_SUMMARY" "$RUNNER_TEMP/rpk-fixed.log"
+      - name: test_pkcs7 and test_cms pass with the seal-openssl patches applied (CVE-2026-45447)
+        run: |
+          set -x
+          cd "$OPENSSL_SRC"
+          # test_cms runs test/pkcs7_test.c and drives PKCS7_verify() through
+          # `openssl smime -verify`, with embedded content and with detached
+          # content (-content, a caller-owned indata BIO) - both paths of the
+          # rewritten cleanup. The tree is still the patched one from above.
+          make test TESTS="test_pkcs7 test_cms" V=1 > "$RUNNER_TEMP/pkcs7-cms-fixed.log" 2>&1 || { cat "$RUNNER_TEMP/pkcs7-cms-fixed.log"; exit 1; }
+          awk '/^(not )?ok [0-9]+ - /' "$RUNNER_TEMP/pkcs7-cms-fixed.log"
+          tail -n 8 "$RUNNER_TEMP/pkcs7-cms-fixed.log"
+          grep -x 'Result: PASS' "$RUNNER_TEMP/pkcs7-cms-fixed.log"
+          grep -E '^Files=2, Tests=[0-9]+' "$RUNNER_TEMP/pkcs7-cms-fixed.log"
+          grep -E 'ok [0-9]+ - test pkcs7' "$RUNNER_TEMP/pkcs7-cms-fixed.log"
+      - name: Build an ASan-instrumented pristine OpenSSL for the CVE-2026-45447 reproducer
+        run: |
+          set -x
+          # A second, untouched copy of the release, same flags as the wheels
+          # plus enable-asan (no-apps keeps it to the libraries).
+          source "$RUNNER_TEMP/openssl-version.sh"
+          mkdir "$RUNNER_TEMP/asan"
+          tar zxf "$RUNNER_TEMP/${OPENSSL_VERSION}.tar.gz" -C "$RUNNER_TEMP/asan"
+          echo "ASAN_OPENSSL_SRC=$RUNNER_TEMP/asan/$OPENSSL_VERSION" >> $GITHUB_ENV
+          cd "$RUNNER_TEMP/asan/$OPENSSL_VERSION"
+          ./config $OPENSSL_BUILD_FLAGS enable-asan
+          make depend
+          make -j4
+          ls -l libcrypto.a
+          # The runner kernel randomises mmap with more bits than the ASan
+          # runtime's shadow layout tolerates; use the classic 28.
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: "Negative control: the CVE-2026-45447 reproducer hits a use-after-free on the unpatched library"
+        run: |
+          set -x
+          cc -fsanitize=address -fno-omit-frame-pointer -g -Wall \
+            -I "$ASAN_OPENSSL_SRC/include" \
+            "$GITHUB_WORKSPACE/.github/bin/seal_cve_2026_45447_repro.c" \
+            "$ASAN_OPENSSL_SRC/libcrypto.a" -ldl -pthread \
+            -o "$RUNNER_TEMP/repro-unpatched"
+          status=0
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/repro-unpatched" > "$RUNNER_TEMP/repro-unpatched.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/repro-unpatched.log"
+          # Expect: the three control cases pass, then in the CVE case
+          # PKCS7_verify() frees indata and the caller's BIO_free(indata)
+          # trips ASan.
+          if [ "$status" -eq 0 ] \
+              || [ "$(grep -c '": ok$' "$RUNNER_TEMP/repro-unpatched.log")" -ne 3 ] \
+              || ! grep -F 'case "empty digestAlgorithms, detached (CVE-2026-45447)": PKCS7_verify freed the caller-owned indata BIO' "$RUNNER_TEMP/repro-unpatched.log" \
+              || ! grep -F 'ERROR: AddressSanitizer: heap-use-after-free' "$RUNNER_TEMP/repro-unpatched.log"; then
+            echo "the reproducer did not hit the CVE-2026-45447 use-after-free on unpatched OpenSSL 3.3.2" >&2
+            exit 1
+          fi
+          echo "EXPECTED: CVE-2026-45447 reproduced on unpatched OpenSSL 3.3.2 - with an empty digestAlgorithms SET, PKCS7_verify() freed the caller-owned indata BIO and the caller's BIO_free(indata) is a heap-use-after-free"
+      - name: The CVE-2026-45447 reproducer is clean with the seal-openssl patches applied as the wheels apply them
+        run: |
+          set -x
+          cd "$ASAN_OPENSSL_SRC"
+          bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+          make -j4
+          cc -fsanitize=address -fno-omit-frame-pointer -g -Wall \
+            -I "$ASAN_OPENSSL_SRC/include" \
+            "$GITHUB_WORKSPACE/.github/bin/seal_cve_2026_45447_repro.c" \
+            "$ASAN_OPENSSL_SRC/libcrypto.a" -ldl -pthread \
+            -o "$RUNNER_TEMP/repro-patched"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/repro-patched" > "$RUNNER_TEMP/repro-patched.log" 2>&1 || { cat "$RUNNER_TEMP/repro-patched.log"; exit 1; }
+          cat "$RUNNER_TEMP/repro-patched.log"
+          if grep -F 'AddressSanitizer' "$RUNNER_TEMP/repro-patched.log"; then
+            exit 1
+          fi
+          test "$(grep -c '": ok$' "$RUNNER_TEMP/repro-patched.log")" -eq 4
+          grep -F 'RESULT: PASS' "$RUNNER_TEMP/repro-patched.log"
+
   manylinux:
     needs: [sdist]
     runs-on: ${{ matrix.MANYLINUX.RUNNER }}
@@ -57,6 +225,7 @@ jobs:
       volumes:
         - /staticnodehost:/staticnodecontainer:rw,rshared
         - /staticnodehost:/__e/node20:ro,rshared
+        - /staticnodehost:/__e/node24:ro,rshared  # seal: the runner now executes node20 actions on node24; serve the image's static node there too
     strategy:
       fail-fast: false
       matrix:
@@ -65,35 +234,40 @@ jobs:
           - { VERSION: "cp311-cp311", ABI_VERSION: 'py39' }
           - { VERSION: "pp39-pypy39_pp73" }
           - { VERSION: "pp310-pypy310_pp73" }
+        # seal: containers pinned by digest to the 2024-10-18 builds that produced the public
+        # 43.0.3 wheels (OpenSSL 3.3.2, rustc 1.82.0); the moving tags now ship OpenSSL 4.x, which
+        # 43.0.3's openssl-sys refuses. ubuntu-latest -> ubuntu-24.04; the retired self-hosted
+        # ARM64 pool -> GitHub's native ubuntu-24.04-arm runner.
         MANYLINUX:
-          - { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest" }
-          - { NAME: "manylinux_2_28_x86_64", CONTAINER: "cryptography-manylinux_2_28:x86_64", RUNNER: "ubuntu-latest"}
-          - { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2:x86_64", RUNNER: "ubuntu-latest"}
+          - { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:a7860f8d0456c706247150d3b5cc75fb7d57e468ebfc637dce48d2ca2d1f000e", RUNNER: "ubuntu-24.04" }
+          - { NAME: "manylinux_2_28_x86_64", CONTAINER: "cryptography-manylinux_2_28@sha256:6868efc9cc1d8d671c8d22318d0d8a415c4ebdd3b73c5c3cc5a763506f8df0c2", RUNNER: "ubuntu-24.04"}
+          - { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2@sha256:8e7927cc5ba5a78ecab83495be35570f17ea6fcd413d65ec352194beaee8aa0f", RUNNER: "ubuntu-24.04"}
 
-          - { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64] }
-          - { NAME: "manylinux_2_28_aarch64", CONTAINER: "cryptography-manylinux_2_28:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
-          - { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+          - { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:ae12e2fb8a34b4f62c2bc2b73d103f4178bb3af1c17453c901ea67d7dd1839fe", RUNNER: "ubuntu-24.04-arm" }
+          - { NAME: "manylinux_2_28_aarch64", CONTAINER: "cryptography-manylinux_2_28@sha256:5cc60792f1b60272e0e4f0976dbe17273db3460bbf778cf1afc373d941264064", RUNNER: "ubuntu-24.04-arm"}
+          - { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2@sha256:4914d6baff3da422cc66c757ee3621dcfca952933b2cc0e8f409dc53de64ef51", RUNNER: "ubuntu-24.04-arm"}
         exclude:
           # There are no readily available musllinux PyPy distributions
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2@sha256:8e7927cc5ba5a78ecab83495be35570f17ea6fcd413d65ec352194beaee8aa0f", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "musllinux_1_2_x86_64", CONTAINER: "cryptography-musllinux_1_2@sha256:8e7927cc5ba5a78ecab83495be35570f17ea6fcd413d65ec352194beaee8aa0f", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2@sha256:4914d6baff3da422cc66c757ee3621dcfca952933b2cc0e8f409dc53de64ef51", RUNNER: "ubuntu-24.04-arm"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "musllinux_1_2_aarch64", CONTAINER: "cryptography-musllinux_1_2@sha256:4914d6baff3da422cc66c757ee3621dcfca952933b2cc0e8f409dc53de64ef51", RUNNER: "ubuntu-24.04-arm"}
 
             # We also don't build pypy wheels for anything except the latest manylinux
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:a7860f8d0456c706247150d3b5cc75fb7d57e468ebfc637dce48d2ca2d1f000e", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:a7860f8d0456c706247150d3b5cc75fb7d57e468ebfc637dce48d2ca2d1f000e", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:ae12e2fb8a34b4f62c2bc2b73d103f4178bb3af1c17453c901ea67d7dd1839fe", RUNNER: "ubuntu-24.04-arm"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:ae12e2fb8a34b4f62c2bc2b73d103f4178bb3af1c17453c901ea67d7dd1839fe", RUNNER: "ubuntu-24.04-arm"}
     name: "${{ matrix.PYTHON.VERSION }} for ${{ matrix.MANYLINUX.NAME }}"
+    timeout-minutes: 60  # seal: cap job runtime (now also builds OpenSSL inline)
     steps:
       - name: Ridiculous-er workaround for static node20
         run: |
@@ -115,10 +289,41 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             ${{ env.BUILD_REQUIREMENTS_PATH }}
+            .github/bin/seal_apply_openssl_patches.sh
+            seal-openssl/
           sparse-checkout-cone-mode: false
       - run: /opt/python/${{ matrix.PYTHON.VERSION }}/bin/python -m venv .venv
       - name: Install Python dependencies
         run: .venv/bin/pip install --require-hashes -r ${{ env.BUILD_REQUIREMENTS_PATH }}
+
+      # seal: the image's prebuilt /opt/pyca/cryptography/openssl is the
+      # unpatched OpenSSL 3.3.2. Rebuild it in place the way the image built it
+      # (pyca/infra@f14188ef install_openssl.sh: same version, sha256, flags,
+      # CentOS 7 perl workaround and prefix), with the OpenSSL CVE backports
+      # vendored in seal-openssl/ applied before Configure.
+      - name: Rebuild the bundled OpenSSL with the seal-openssl patches
+        shell: bash
+        run: |
+          set -xe
+          INFRA=https://raw.githubusercontent.com/pyca/infra/f14188efc1e6a9e183b3786e7da171d4c632661a/cryptography-linux
+          curl -fsSL -o "$RUNNER_TEMP/openssl-version.sh" "$INFRA/openssl-version.sh"
+          source "$RUNNER_TEMP/openssl-version.sh"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/${OPENSSL_VERSION}/${OPENSSL_VERSION}.tar.gz"
+          echo "${OPENSSL_SHA256}  ${OPENSSL_VERSION}.tar.gz" | sha256sum -c -
+          tar zxf "${OPENSSL_VERSION}.tar.gz"
+          cd "${OPENSSL_VERSION}"
+          if [ -f /etc/redhat-release ] && grep -q "CentOS Linux release 7" /etc/redhat-release; then
+              curl -fsSL -o ../list-util-pairs-25367.patch "$INFRA/list-util-pairs-25367.patch"
+              git apply ../list-util-pairs-25367.patch
+          fi
+          bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+          rm -rf /opt/pyca/cryptography/openssl
+          ./config $OPENSSL_BUILD_FLAGS --prefix=/opt/pyca/cryptography/openssl --openssldir=/opt/pyca/cryptography/openssl
+          make depend
+          make -j4
+          make install_sw install_ssldirs
+          ls -l /opt/pyca/cryptography/openssl/lib*/libssl.a /opt/pyca/cryptography/openssl/lib*/libcrypto.a
 
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
@@ -142,7 +347,7 @@ jobs:
       - run: unzip wheelhouse/*.whl -d execstack.check
       - run: |
           results=$(readelf -lW execstack.check/cryptography/hazmat/bindings/*.so)
-          count=$(echo "$results" | grep -c 'GNU_STACK.*[R ][W ]E' || true)
+          count=$(echo "$results" | awk '/GNU_STACK.*[R ][W ]E/{n++} END{print n+0}')  # seal: awk count replaces grep -c with a masked exit status (same result)
           if [ "$count" -ne 0 ]; then
             exit 1
           else
@@ -160,7 +365,8 @@ jobs:
 
   macos:
     needs: [sdist]
-    runs-on: macos-13
+    runs-on: macos-15-intel  # seal: macos-13 retired; same x86_64 host arch (PyPy legs build x86_64 wheels)
+    timeout-minutes: 45  # seal: cap job runtime (now also builds OpenSSL inline)
     strategy:
       fail-fast: false
       matrix:
@@ -209,6 +415,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             ${{ env.BUILD_REQUIREMENTS_PATH }}
+            .github/actions/seal-openssl-macos/
+            .github/bin/seal_apply_openssl_patches.sh
+            seal-openssl/
           sparse-checkout-cone-mode: false
       - name: Setup python
         run: |
@@ -222,18 +431,11 @@ jobs:
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
         if: contains(matrix.PYTHON.VERSION, 'pypy')
-      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
-        with:
-          repo: pyca/infra
-          workflow: build-macos-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: openssl-macos-universal2
-          path: "../openssl-macos-universal2/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+      # seal: pyca/infra build-macos-openssl.yml OpenSSL 3.3.2 artifacts expired (now 4.x); rebuilt inline
+      - uses: ./.github/actions/seal-openssl-macos
       - uses: dtolnay/rust-toolchain@1482605bfc5719782e1267fd0c0cc350fe7646b8
         with:
-          toolchain: stable
+          toolchain: 1.82.0  # seal: rustc of the public 43.0.3 wheels (was: stable)
           # Add the arm64 target in addition to the native arch (x86_64)
           target: aarch64-apple-darwin
       - run: ${{ matrix.PYTHON.BIN_PATH }} -m venv venv
@@ -279,6 +481,7 @@ jobs:
   windows:
     needs: [sdist]
     runs-on: windows-latest
+    timeout-minutes: 45  # seal: cap job runtime (now also builds OpenSSL inline)
     strategy:
       fail-fast: false
       matrix:
@@ -306,6 +509,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             ${{ env.BUILD_REQUIREMENTS_PATH }}
+            .github/actions/seal-openssl-windows/
+            .github/bin/seal_apply_openssl_patches.sh
+            seal-openssl/
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
@@ -313,24 +519,20 @@ jobs:
           name: cryptography-sdist
 
       - name: Setup python
-        uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcf80e669f # v5.1.1
+        # seal: v5.1.1 now installs a 32-bit PyPy on Windows even with architecture x64; v5.6.0 installs the win64 build
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           architecture: ${{ matrix.WINDOWS.ARCH }}
       - uses: dtolnay/rust-toolchain@1482605bfc5719782e1267fd0c0cc350fe7646b8
         with:
-          toolchain: stable
+          toolchain: 1.82.0  # seal: rustc of the public 43.0.3 wheels (was: stable)
           target: ${{ matrix.WINDOWS.RUST_TRIPLE }}
 
-      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
+      # seal: pyca/infra build-windows-openssl.yml OpenSSL 3.3.2 artifacts expired (now 4.x); rebuilt inline
+      - uses: ./.github/actions/seal-openssl-windows
         with:
-          repo: pyca/infra
-          workflow: build-windows-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: "openssl-${{ matrix.WINDOWS.WINDOWS }}"
-          path: "C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          openssl-name: ${{ matrix.WINDOWS.WINDOWS }}
       - name: Configure OpenSSL
         run: |
             echo "OPENSSL_DIR=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}" >> $GITHUB_ENV

@@ -1,0 +1,80 @@
+name: Build OpenSSL for Windows (seal)
+description: >-
+  seal: the pyca/infra build-windows-openssl.yml artifacts that 43.0.3
+  downloaded (OpenSSL 3.3.2, Oct 2024) have expired, and the current ones ship
+  OpenSSL 4.x which 43.0.3's openssl-sys refuses. Rebuild them the way
+  pyca/infra@f14188ef (the infra commit current when 43.0.3 was released) did:
+  same openssl-version.sh (version, sha256, flags) and the same Configure
+  targets (VC-WIN32 / VC-WIN64A), with two runner-drift-only changes from later
+  pyca/infra: build_openssl.bat from 72cba49f6e (locates Visual Studio via
+  vswhere instead of the hardcoded VS2022 Enterprise path) and extracting with
+  tar instead of WinRAR. Output lands in C:/openssl-<name>/ exactly where the
+  download step used to put it. The OpenSSL CVE backports vendored in
+  seal-openssl/ are applied to the extracted tree before Configure
+  (.github/bin/seal_apply_openssl_patches.sh), so the caller's checkout must
+  include both paths.
+inputs:
+  openssl-name:
+    description: 'win32 or win64'
+    required: true
+
+runs:
+  using: "composite"
+
+  steps:
+    - name: Load OpenSSL cache
+      id: cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v4.0.2 is auto-failed by GitHub (retired cache service API)
+      with:
+        path: C:/openssl-${{ inputs.openssl-name }}
+        key: seal-openssl-windows-${{ inputs.openssl-name }}-f14188ef-${{ hashFiles('.github/actions/seal-openssl-windows/action.yml', '.github/bin/seal_apply_openssl_patches.sh', 'seal-openssl/**') }}-0
+    - run: choco install -y nasm jom
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+    - name: Export OpenSSL version
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$RUNNER_TEMP/openssl-build"
+        curl -fsSL -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/f14188efc1e6a9e183b3786e7da171d4c632661a/cryptography-linux/openssl-version.sh
+        curl -fsSL -o "$RUNNER_TEMP/openssl-build/build_openssl.bat" https://raw.githubusercontent.com/pyca/infra/72cba49f6e419fdff8973ee7db48913053ea8730/windows/openssl/build_openssl.bat
+        source "$RUNNER_TEMP/openssl-version.sh"
+        echo "OPENSSL_VERSION=$OPENSSL_VERSION" >> $GITHUB_ENV
+        echo "OPENSSL_SHA256=$OPENSSL_SHA256" >> $GITHUB_ENV
+        echo "OPENSSL_BUILD_FLAGS_WINDOWS=$OPENSSL_BUILD_FLAGS_WINDOWS" >> $GITHUB_ENV
+      shell: bash
+    - name: Download OpenSSL source
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      run: |
+        wget "https://github.com/openssl/openssl/releases/download/${env:OPENSSL_VERSION}/${env:OPENSSL_VERSION}.tar.gz" -OutFile 'openssl-latest.tar.gz'
+        if ((Get-FileHash openssl-latest.tar.gz -Algorithm SHA256).Hash -ne $env:OPENSSL_SHA256) {
+            Write-Error 'Hashes do not match' -ErrorAction Stop
+        }
+      shell: powershell
+    - run: tar -xzf openssl-latest.tar.gz
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      shell: cmd
+    - name: Apply the seal-openssl patches
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      run: |
+        cd "$OPENSSL_VERSION"
+        bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+      shell: bash
+    - run: build_openssl.bat ${{ inputs.openssl-name }}
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      shell: cmd
+    - name: Place OpenSSL where the pyca/infra download step put it
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "C:/openssl-${OPENSSL_NAME}"
+        cp -r "$RUNNER_TEMP/openssl-build/build/." "C:/openssl-${OPENSSL_NAME}/"
+      env:
+        OPENSSL_NAME: ${{ inputs.openssl-name }}
+      shell: bash
+    - run: ls -R "C:/openssl-${OPENSSL_NAME}" | head -40
+      env:
+        OPENSSL_NAME: ${{ inputs.openssl-name }}
+      shell: bash

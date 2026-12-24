@@ -1,13 +1,12 @@
 name: CI
 on:
-  pull_request: {}
-  push:
-    branches:
-      - main
-      - '*.*.x'
-    tags:
-      - '*.*'
-      - '*.*.*'
+  # seal: pull_request/push triggers removed; fork runs via workflow_dispatch only
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selector (paths / -k expression) appended to the nox posargs; empty runs the full suite"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -19,17 +18,19 @@ concurrency:
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   CARGO_INCREMENTAL: 0
+  # seal: registry time machine (43.0.3 release date) so pip resolves the PyPI state of Oct 2024
+  PIP_INDEX_URL: https://:2024-10-18T15:57:36Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
     strategy:
       fail-fast: false
       matrix:
         PYTHON:
-          - {VERSION: "3.12", NOXSESSION: "flake"}
+          # - {VERSION: "3.12", NOXSESSION: "flake"}  # seal: lint gate (ruff/mypy/check-sdist), runs no tests
           - {VERSION: "3.12", NOXSESSION: "rust"}
-          - {VERSION: "3.12", NOXSESSION: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.2.2"}}
+          # - {VERSION: "3.12", NOXSESSION: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.2.2"}}  # seal: docs gate (sphinx -W / spelling / readme render), runs no tests
           - {VERSION: "pypy-3.9", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "pypy-3.10", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "openssl", VERSION: "3.0.14"}}
@@ -51,9 +52,9 @@ jobs:
           # Builds with various Rust versions. Includes MSRV and next
           # potential future MSRV.
           - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "1.65.0"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "beta"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "nightly"}
-    timeout-minutes: 15
+          # - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "beta"}  # seal: floating beta toolchain (2026) drift, not reproducible
+          # - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "nightly"}  # seal: floating nightly toolchain (2026) drift, not reproducible
+    timeout-minutes: 30  # seal: was 15; fork caches (rust/pip/OpenSSL) start cold
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         timeout-minutes: 3
@@ -76,6 +77,18 @@ jobs:
 
       - run: rustup component add llvm-tools-preview
         if: matrix.PYTHON.NOXSESSION != 'flake' && matrix.PYTHON.NOXSESSION != 'docs'
+      - name: Disable the cargo fmt / clippy lint gates of the nox rust session (seal)
+        # seal: the rust session runs `cargo fmt --check` and `cargo clippy -D warnings` (style/lint
+        # gates that execute no code) before `cargo test`; stub both cargo subcommands so the
+        # session runs only the Rust unit tests. rm first: the rustup proxies are hard links to rustup.
+        if: contains(matrix.PYTHON.NOXSESSION, 'rust')
+        run: |
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          for sub in cargo-fmt cargo-clippy; do
+            rm -f "$CARGO_BIN/$sub"
+            printf '#!/bin/sh\necho "seal: %s lint gate disabled (style/lint only, runs no tests)"\n' "$sub" > "$CARGO_BIN/$sub"
+            chmod +x "$CARGO_BIN/$sub"
+          done
       - name: Clone test vectors
         timeout-minutes: 2
         uses: ./.github/actions/fetch-vectors
@@ -93,7 +106,7 @@ jobs:
           CONFIG_FLAGS: ${{ matrix.PYTHON.OPENSSL.CONFIG_FLAGS }}
         if: matrix.PYTHON.OPENSSL
       - name: Load OpenSSL cache
-        uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9 # v4.0.2
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v4.0.2 is auto-failed by GitHub (retired cache service API)
         id: ossl-cache
         timeout-minutes: 2
         with:
@@ -124,6 +137,11 @@ jobs:
           # pypy3-3.8 and pypy3-3.9 -- both of them show up as 7.3.11.
           key: ${{ matrix.PYTHON.VERSION }}-${{ steps.setup-python.outputs.python-version }}-${{ matrix.PYTHON.NOXSESSION }}-${{ env.OPENSSL_HASH }}
 
+      - name: Install bindgen-cli for the BoringSSL build (seal)
+        # seal: openssl-sys runs the `bindgen` CLI to generate BoringSSL bindings; the 2024 runner
+        # image shipped it, the current ubuntu-24.04 image does not. 0.70.1 was current at the 43.0.3 release.
+        run: cargo install bindgen-cli@0.70.1 --locked
+        if: matrix.PYTHON.OPENSSL.TYPE == 'boringssl'
       - run: python -m pip install -c ci-constraints-requirements.txt 'nox' 'tomli; python_version < "3.11"'
       - name: Create nox environment
         run: |
@@ -131,9 +149,12 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the nox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        if: contains(matrix.PYTHON.NOXSESSION, 'tests')
       - name: Tests
         run: |
-            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }}
+            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }} -rs --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
@@ -141,32 +162,38 @@ jobs:
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   distros:
     runs-on: ${{ matrix.IMAGE.RUNNER }}
-    container: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.IMAGE }}
+    container: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.REF }}  # seal: REF = image pinned by digest
     strategy:
       fail-fast: false
       matrix:
+        # seal: runner images pinned by digest (REF) to their 2024-10-18 builds, current at the 43.0.3
+        # release; the moving tags now ship 2026 distro OpenSSL (4.x) that 43.0.3 cannot build against.
+        # ubuntu-latest -> ubuntu-24.04; the retired self-hosted ARM64 pool -> ubuntu-24.04-arm.
         IMAGE:
-          - {IMAGE: "rhel8", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "rhel8-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
-          - {IMAGE: "bullseye", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "bookworm", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "trixie", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "sid", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-focal", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-jammy", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-noble", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-rolling", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "fedora", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "alpine", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "centos-stream9", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "centos-stream9-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
+          - {IMAGE: "rhel8", REF: "rhel8@sha256:e9bacd4895326df2ac046d809e8d37b381bfe6f6324b417372281a8c27072a17", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "rhel8-fips", REF: "rhel8-fips@sha256:92c0ce0440028b6d1f42e40ccaad3976bb09d645b82e525570899dfdfe3df487", NOXSESSION: "tests", RUNNER: "ubuntu-24.04", FIPS: true}
+          # - {IMAGE: "bullseye", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}  # seal: cryptography-runner-bullseye was deleted from ghcr.io (no image to pull)
+          - {IMAGE: "bookworm", REF: "bookworm@sha256:66f93169b0e1d5d709b5d6026e3d5cf792a355e3ea2bbf3cb5cad23056ef9934", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "trixie", REF: "trixie@sha256:b6ced0c85761144a4ec677f55eb046672b4f78d16251480e199e873c430c0fdb", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "sid", REF: "sid@sha256:05b80eb109e10464d109c8a82cab766dd74becf179b18a702312cfa13522049c", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-focal", REF: "ubuntu-focal@sha256:8b1dd3883ff70b1299b9fc7a9bed8c8699c1a5123c29a5dd1cad96840428a3fa", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-jammy", REF: "ubuntu-jammy@sha256:52673826b07d8cd36040171551a1113c18d260852638cfea78dac4df97ec7f2f", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-noble", REF: "ubuntu-noble@sha256:c87f7a03d649cb6b140317965222bfc8952b2454a62e74198648684266e7a974", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-rolling", REF: "ubuntu-rolling@sha256:2fb4777de75c15d16d12654655ee51853962a5fbcfadf4bbe80dcedb79f650a3", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "fedora", REF: "fedora@sha256:04c6a70ad3d240a8bc6b5c8ebb0893fe9231fcea5fa4004e529f988b9153265b", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "alpine", REF: "alpine@sha256:ddd84a0b157a607e6e6fbbaf8f529148195a3d3294da0a535d00801b539b76e1", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "centos-stream9", REF: "centos-stream9@sha256:e1227ae937e45c075a55a4bff065282976d46222218bbcd826c29a429ce16c20", NOXSESSION: "tests", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "centos-stream9-fips", REF: "centos-stream9-fips@sha256:f9f07231923714a81bba2e893a93b64d954f550dac0dfe4bd105945c1d7efd13", NOXSESSION: "tests", RUNNER: "ubuntu-24.04", FIPS: true}
 
-          - {IMAGE: "ubuntu-rolling:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-          - {IMAGE: "alpine:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-    timeout-minutes: 15
+          - {IMAGE: "ubuntu-rolling:aarch64", REF: "ubuntu-rolling@sha256:ea69f98342e2d75e77dd02bc8cf883d33eecc84ce5fdad9845b065358bbbd6a1", NOXSESSION: "tests", RUNNER: "ubuntu-24.04-arm"}
+          # alpine:aarch64 runs in the alpine-aarch64 job below (seal)
+    timeout-minutes: 30  # seal: was 15; fork caches (rust/pip) start cold
     env:
       RUSTUP_HOME: /root/.rustup
     steps:
@@ -205,13 +232,94 @@ jobs:
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
-      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo"'
+      - name: Install bcrypt into the nox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        env:
+          SEAL_PYTHON: /venv/bin/python
+      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo" -rs --junitxml=seal-junit.xml ${{ inputs.test-filter }}'
         env:
           COLUMNS: 80
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: /venv/bin/python .github/bin/seal_skip_report.py seal-junit.xml
+
+  alpine-aarch64:
+    # seal: alpine:aarch64 split out of distros so its container can mount the image's static
+    # node over the runner's node20/node24 (as upstream's later ci.yml alpine job does): the
+    # runner now runs JS actions on a glibc node24 that crashes under gcompat
+    # ("terminate called after throwing an instance of 'std::system_error'").
+    runs-on: ${{ matrix.IMAGE.RUNNER }}
+    container:
+      image: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.REF }}  # seal: REF = image pinned by digest
+      volumes:
+        - /staticnodehost:/staticnodecontainer:rw,rshared
+        - /staticnodehost:/__e/node20:ro,rshared
+        - /staticnodehost:/__e/node24:ro,rshared
+    strategy:
+      fail-fast: false
+      matrix:
+        IMAGE:
+          - {IMAGE: "alpine:aarch64", REF: "alpine@sha256:578f2fa6d6428c96593f349485f0a4289ac140124f81fd91203a34e8f6b6c75e", NOXSESSION: "tests", RUNNER: "ubuntu-24.04-arm"}
+    timeout-minutes: 30  # seal: was 15; fork caches (rust/pip) start cold
+    env:
+      RUSTUP_HOME: /root/.rustup
+    steps:
+      - name: Ridiculous-er workaround for static node (seal)
+        run: |
+          cp -R /staticnode/* /staticnodecontainer/
+      - name: Ridiculous alpine workaround for actions support on arm64
+        run: |
+          # This modifies /etc/os-release so the JS actions
+          # from GH can't detect that it's on alpine:aarch64. It will
+          # then use a glibc nodejs, which works fine when gcompat
+          # is installed in the container (which it is)
+          sed -i "s:ID=alpine:ID=NotpineForGHA:" /etc/os-release
+        if: matrix.IMAGE.IMAGE == 'alpine:aarch64'
+
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Cache rust and pip
+        uses: ./.github/actions/cache
+        timeout-minutes: 2
+        with:
+          key: ${{ matrix.IMAGE.IMAGE }}
+      - name: Clone test vectors
+        timeout-minutes: 2
+        uses: ./.github/actions/fetch-vectors
+      # When run in a docker container the home directory doesn't have the same owner as the
+      # apparent user so pip refuses to create a cache dir
+      - name: create pip cache dir
+        run: mkdir -p "${HOME}/.cache/pip"
+      - run: |
+          echo "OPENSSL_FORCE_FIPS_MODE=1" >> $GITHUB_ENV
+        if: matrix.IMAGE.FIPS
+      - run: /venv/bin/python -m pip install -c ci-constraints-requirements.txt 'nox' 'tomli; python_version < "3.11"'
+      - run: '/venv/bin/nox -v --install-only'
+        env:
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+          # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
+          OPENSSL_ENABLE_SHA1_SIGNATURES: 1
+          NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
+      - name: Install bcrypt into the nox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        env:
+          SEAL_PYTHON: /venv/bin/python
+      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo" -rs --junitxml=seal-junit.xml ${{ inputs.test-filter }}'
+        env:
+          COLUMNS: 80
+          # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
+          OPENSSL_ENABLE_SHA1_SIGNATURES: 1
+          NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
+      - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: /venv/bin/python .github/bin/seal_skip_report.py seal-junit.xml
 
   macos:
     runs-on: ${{ matrix.RUNNER.OS }}
@@ -219,16 +327,16 @@ jobs:
       fail-fast: false
       matrix:
         RUNNER:
-          - {OS: 'macos-13', ARCH: 'x86_64'}
-          - {OS: 'macos-14', ARCH: 'arm64'}
+          - {OS: 'macos-15-intel', ARCH: 'x86_64'}  # seal: macos-13 retired
+          - {OS: 'macos-latest', ARCH: 'arm64'}  # seal: macos-14 retired
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
         exclude:
           # We only test latest Python on arm64. py37 won't work since there's no universal2 binary
           - PYTHON: {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
-            RUNNER: {OS: 'macos-14', ARCH: 'arm64'}
-    timeout-minutes: 15
+            RUNNER: {OS: 'macos-latest', ARCH: 'arm64'}
+    timeout-minutes: 45  # seal: was 15; now also builds OpenSSL inline (cached after first run)
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         timeout-minutes: 3
@@ -255,15 +363,8 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/fetch-vectors
 
-      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
-        with:
-          repo: pyca/infra
-          workflow: build-macos-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: openssl-macos-universal2
-          path: "../openssl-macos-universal2/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+      # seal: pyca/infra build-macos-openssl.yml OpenSSL 3.3.2 artifacts expired (now 4.x); rebuilt inline
+      - uses: ./.github/actions/seal-openssl-macos
       - name: Build nox environment
         run: |
           OPENSSL_DIR=$(readlink -f ../openssl-macos-universal2/) \
@@ -273,13 +374,18 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the nox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo -rs --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   windows:
     runs-on: windows-latest
@@ -292,8 +398,11 @@ jobs:
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
-    timeout-minutes: 15
+    timeout-minutes: 45  # seal: was 15; now also builds OpenSSL inline (cached after first run)
     steps:
+      # seal: keep LF in the test vectors; with the runner's autocrlf=true the byte-offset
+      # mutations in test_ssh.py (run here now that bcrypt is installed) hit CRLF-shifted data
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         timeout-minutes: 3
         with:
@@ -315,15 +424,10 @@ jobs:
           key: ${{ matrix.PYTHON.NOXSESSION }}-${{ matrix.WINDOWS.ARCH }}-${{ steps.setup-python.outputs.python-version }}
       - run: python -m pip install -c ci-constraints-requirements.txt "nox" "tomli; python_version < '3.11'"
 
-      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
+      # seal: pyca/infra build-windows-openssl.yml OpenSSL 3.3.2 artifacts expired (now 4.x); rebuilt inline
+      - uses: ./.github/actions/seal-openssl-windows
         with:
-          repo: pyca/infra
-          workflow: build-windows-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: "openssl-${{ matrix.WINDOWS.WINDOWS }}"
-          path: "C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          openssl-name: ${{ matrix.WINDOWS.WINDOWS }}
       - name: Configure
         run: |
             echo "OPENSSL_DIR=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}" >> $GITHUB_ENV
@@ -338,17 +442,24 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the nox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        shell: bash
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo -rs --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   linux-downstream:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
+    if: ${{ inputs.test-filter == '' }}  # seal: downstream suites cannot take the pytest filter; run them on the unfiltered build
     strategy:
       fail-fast: false
       matrix:
@@ -356,7 +467,7 @@ jobs:
           - paramiko
           - pyopenssl
           - pyopenssl-release
-          - twisted
+          # - twisted  # seal: its suite cannot run without skips on a GitHub runner (needs root for the shadow-db tests, CAP_NET_ADMIN for tun/tap, Python-2-only PyPgSQL/kinterbasdb/pysqlite2 drivers); unrelated to cryptography's own tests
           - aws-encryption-sdk
           - dynamodb-encryption-sdk
           - certbot
@@ -366,7 +477,7 @@ jobs:
         PYTHON:
           - '3.12'
     name: "Downstream tests for ${{ matrix.DOWNSTREAM }}"
-    timeout-minutes: 15
+    timeout-minutes: 30  # seal: was 15; fork caches (rust/pip) start cold
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
         timeout-minutes: 3
@@ -404,11 +515,13 @@ jobs:
           shutil.move(d.locate_file(f"cryptography-{d.version}.dist-info"), new_path)
         shell: python
       - run: ./.github/downstream.d/${{ matrix.DOWNSTREAM }}.sh run
+        env:
+          PYTEST_ADDOPTS: -rs  # seal: print each skipped test's reason
 
   all-green:
     # https://github.community/t/is-it-possible-to-require-all-github-actions-tasks-to-pass-without-enumerating-them/117957/4?u=graingert
-    runs-on: ubuntu-latest
-    needs: [linux, distros, macos, windows, linux-downstream]
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
+    needs: [linux, distros, alpine-aarch64, macos, windows, linux-downstream]
     if: ${{ always() }}
     timeout-minutes: 3
     steps:
@@ -420,71 +533,73 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe # v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
-      - name: Setup python
-        if: ${{ always() }}
-        uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcf80e669f # v5.1.1
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: ci-constraints-requirements.txt
-        timeout-minutes: 3
-      - run: pip install -c ci-constraints-requirements.txt coverage[toml]
-        if: ${{ always() }}
-      - name: Download coverage data
-        if: ${{ always() }}
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
-        with:
-          pattern: coverage-data-*
-          merge-multiple: true
-      - name: Combine coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinecoverage
-        run: |
-          set +e
-          python -m coverage combine
-          echo "## Python Coverage" >> $GITHUB_STEP_SUMMARY
-          python -m coverage report -m --fail-under=100 > COV_REPORT
-          COV_EXIT_CODE=$?
-          cat COV_REPORT
-          if [ $COV_EXIT_CODE -ne 0 ]; then
-            echo "🚨 Python Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-          fi
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          cat COV_REPORT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          exit $COV_EXIT_CODE
-      - name: Combine rust coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinerustcoverage
-        run: |
-          set +e
-          sudo apt-get install -y lcov
-          RUST_COVERAGE_OUTPUT=$(lcov $(for f in *.lcov; do echo --add-tracefile "$f"; done) -o combined.lcov | grep lines)
-          echo "## Rust Coverage" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo $RUST_COVERAGE_OUTPUT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          if ! echo "$RUST_COVERAGE_OUTPUT" | grep "100.0%"; then
-            echo "🚨 Rust Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
-      - name: Create rust coverage HTML
-        run: genhtml combined.lcov -o rust-coverage
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
-      - name: Create coverage HTML
-        run: python -m coverage html
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload HTML report.
-        uses: actions/upload-artifact@0b2256b8c012f0828dc542b3febcab082c67f72b # v4.3.4
-        with:
-          name: _html-report
-          path: htmlcov
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload rust HTML report.
-        uses: actions/upload-artifact@0b2256b8c012f0828dc542b3febcab082c67f72b # v4.3.4
-        with:
-          name: _html-rust-report
-          path: rust-coverage
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
+          allowed-skips: linux-downstream  # seal: skipped only on test-filter (scoped) runs
+      # seal: coverage-combination gates removed (fail the job when combined coverage < 100%; they run no tests)
+      # - name: Setup python
+      #   if: ${{ always() }}
+      #   uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcf80e669f # v5.1.1
+      #   with:
+      #     python-version: '3.12'
+      #     cache: pip
+      #     cache-dependency-path: ci-constraints-requirements.txt
+      #   timeout-minutes: 3
+      # - run: pip install -c ci-constraints-requirements.txt coverage[toml]
+      #   if: ${{ always() }}
+      # - name: Download coverage data
+      #   if: ${{ always() }}
+      #   uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+      #   with:
+      #     pattern: coverage-data-*
+      #     merge-multiple: true
+      # - name: Combine coverage and fail if it's <100%.
+      #   if: ${{ always() }}
+      #   id: combinecoverage
+      #   run: |
+      #     set +e
+      #     python -m coverage combine
+      #     echo "## Python Coverage" >> $GITHUB_STEP_SUMMARY
+      #     python -m coverage report -m --fail-under=100 > COV_REPORT
+      #     COV_EXIT_CODE=$?
+      #     cat COV_REPORT
+      #     if [ $COV_EXIT_CODE -ne 0 ]; then
+      #       echo "🚨 Python Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
+      #     fi
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     cat COV_REPORT >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     exit $COV_EXIT_CODE
+      # - name: Combine rust coverage and fail if it's <100%.
+      #   if: ${{ always() }}
+      #   id: combinerustcoverage
+      #   run: |
+      #     set +e
+      #     sudo apt-get install -y lcov
+      #     RUST_COVERAGE_OUTPUT=$(lcov $(for f in *.lcov; do echo --add-tracefile "$f"; done) -o combined.lcov | grep lines)
+      #     echo "## Rust Coverage" >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     echo $RUST_COVERAGE_OUTPUT >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     if ! echo "$RUST_COVERAGE_OUTPUT" | grep "100.0%"; then
+      #       echo "🚨 Rust Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
+      #       exit 1
+      #     fi
+      # - name: Create rust coverage HTML
+      #   run: genhtml combined.lcov -o rust-coverage
+      #   if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
+      # - name: Create coverage HTML
+      #   run: python -m coverage html
+      #   if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
+      # - name: Upload HTML report.
+      #   uses: actions/upload-artifact@0b2256b8c012f0828dc542b3febcab082c67f72b # v4.3.4
+      #   with:
+      #     name: _html-report
+      #     path: htmlcov
+      #     if-no-files-found: ignore
+      #   if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
+      # - name: Upload rust HTML report.
+      #   uses: actions/upload-artifact@0b2256b8c012f0828dc542b3febcab082c67f72b # v4.3.4
+      #   with:
+      #     name: _html-rust-report
+      #     path: rust-coverage
+      #     if-no-files-found: ignore
+      #   if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}

@@ -4,9 +4,7 @@ permissions:
 
 on:
   workflow_dispatch:
-  schedule:
-    # Run daily
-    - cron: "0 0 * * *"
+  # seal: schedule trigger removed; nothing fires on the fork
 
 jobs:
   bump:

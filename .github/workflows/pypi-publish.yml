@@ -11,9 +11,7 @@ on:
         required: true
         type: choice
         options: ["testpypi", "pypi"]
-  workflow_run:
-    workflows: ["Wheel Builder"]
-    types: [completed]
+  # seal: workflow_run trigger removed; the fork never publishes wheel-builder output
 
 env:
   PUBLISH_REQUIREMENTS_PATH: .github/requirements/publish-requirements.txt
